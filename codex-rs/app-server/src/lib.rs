@@ -205,6 +205,45 @@ enum OutboundControlEvent {
     DisconnectAll,
 }
 
+async fn dispatch_network_message(
+    processor: &Arc<MessageProcessor>,
+    transport: &AppServerTransport,
+    connection_id: ConnectionId,
+    session: &Arc<ConnectionSessionState>,
+    message: JSONRPCMessage,
+    remote_control_status: &codex_app_server_protocol::RemoteControlStatusChangedNotification,
+) {
+    if session.rpc_gate.is_closed() {
+        return;
+    }
+    match message {
+        JSONRPCMessage::Request(request) => {
+            if let Some(activation) = processor
+                .process_request(
+                    connection_id,
+                    request,
+                    transport,
+                    Arc::clone(session),
+                )
+                .await
+            {
+                processor
+                    .finish_json_initialize(activation, remote_control_status.clone())
+                    .await;
+            }
+        }
+        JSONRPCMessage::Response(response) => {
+            processor.process_response(connection_id, response).await;
+        }
+        JSONRPCMessage::Notification(notification) => {
+            processor.process_notification(notification).await;
+        }
+        JSONRPCMessage::Error(err) => {
+            processor.process_error(connection_id, err).await;
+        }
+    }
+}
+
 #[derive(Default)]
 struct ShutdownState {
     requested: bool,
@@ -1239,35 +1278,15 @@ pub async fn run_main_with_transport_options(
                                     warn!("dropping message from unknown connection: {connection_id:?}");
                                     continue;
                                 };
-                                if session.rpc_gate.is_closed() {
-                                    continue;
-                                }
-                                match message {
-                                    JSONRPCMessage::Request(request) => {
-                                        if let Some(activation) = processor
-                                            .process_request(
-                                                connection_id,
-                                                request,
-                                                &transport,
-                                                Arc::clone(session),
-                                            )
-                                            .await
-                                        {
-                                            processor
-                                                .finish_json_initialize(activation, remote_control_status.clone())
-                                                .await;
-                                        }
-                                    }
-                                    JSONRPCMessage::Response(response) => {
-                                        processor.process_response(connection_id, response).await;
-                                    }
-                                    JSONRPCMessage::Notification(notification) => {
-                                        processor.process_notification(notification).await;
-                                    }
-                                    JSONRPCMessage::Error(err) => {
-                                        processor.process_error(connection_id, err).await;
-                                    }
-                                }
+                                dispatch_network_message(
+                                    &processor,
+                                    &transport,
+                                    connection_id,
+                                    session,
+                                    message,
+                                    &remote_control_status,
+                                )
+                                .await;
                             }
                         }
                     }
