@@ -613,6 +613,7 @@ impl RemoteAppServerClient {
         let Self {
             command_tx,
             event_rx,
+            cancelled_requests: _,
             pending_events: _pending_events,
             metadata: _,
             worker_handle,
@@ -704,7 +705,9 @@ impl RemoteAppServerRequestHandle {
         struct Cancellation<'a>(Option<&'a tokio::sync::Notify>);
         impl Drop for Cancellation<'_> {
             fn drop(&mut self) {
-                if let Some(wake) = self.0 { wake.notify_one(); }
+                if let Some(wake) = self.0 {
+                    wake.notify_one();
+                }
             }
         }
         let mut cancellation = Cancellation(Some(&self.cancelled_requests));
@@ -1109,6 +1112,7 @@ mod tests {
             let _ = delivered_tx.send(result);
         });
         let client = RemoteAppServerClient {
+            cancelled_requests: Default::default(),
             command_tx,
             event_rx,
             pending_events: VecDeque::new(),
