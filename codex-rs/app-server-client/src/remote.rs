@@ -165,6 +165,7 @@ struct RemoteServerMetadata {
 
 pub struct RemoteAppServerClient {
     command_tx: mpsc::Sender<RemoteClientCommand>,
+    cancelled_requests: std::sync::Arc<tokio::sync::Notify>,
     event_rx: mpsc::UnboundedReceiver<AppServerEvent>,
     pending_events: VecDeque<AppServerEvent>,
     metadata: RemoteServerMetadata,
@@ -174,6 +175,7 @@ pub struct RemoteAppServerClient {
 #[derive(Clone)]
 pub struct RemoteAppServerRequestHandle {
     command_tx: mpsc::Sender<RemoteClientCommand>,
+    cancelled_requests: std::sync::Arc<tokio::sync::Notify>,
 }
 
 enum SocketPeerPolicy {
@@ -262,12 +264,15 @@ impl RemoteAppServerClient {
 
         let (command_tx, mut command_rx) = mpsc::channel::<RemoteClientCommand>(channel_capacity);
         let (event_tx, event_rx) = mpsc::unbounded_channel::<AppServerEvent>();
+        let cancelled_requests = std::sync::Arc::new(tokio::sync::Notify::new());
+        let abandoned = cancelled_requests.clone();
         let worker_handle = tokio::spawn(async move {
             let mut pending_requests =
                 HashMap::<RequestId, oneshot::Sender<IoResult<RequestResult>>>::new();
             let mut worker_exit_error: Option<(ErrorKind, String)> = None;
             loop {
                 tokio::select! {
+                    _ = abandoned.notified() => pending_requests.retain(|_, reply| !reply.is_closed()),
                     command = command_rx.recv() => {
                         let Some(command) = command else {
                             let _ = stream.close().await;
@@ -275,6 +280,7 @@ impl RemoteAppServerClient {
                         };
                         match command {
                             RemoteClientCommand::Request { request, response_tx } => {
+                                if response_tx.is_closed() { continue; }
                                 let request_id = request.id.clone();
                                 if pending_requests.contains_key(&request_id) {
                                     let _ = response_tx.send(Err(IoError::new(
@@ -526,6 +532,7 @@ impl RemoteAppServerClient {
 
         Ok(Self {
             command_tx,
+            cancelled_requests,
             event_rx,
             pending_events: pending_events.into(),
             metadata,
@@ -536,6 +543,7 @@ impl RemoteAppServerClient {
     pub fn request_handle(&self) -> RemoteAppServerRequestHandle {
         RemoteAppServerRequestHandle {
             command_tx: self.command_tx.clone(),
+            cancelled_requests: self.cancelled_requests.clone(),
         }
     }
 
@@ -691,6 +699,15 @@ impl RemoteAppServerRequestHandle {
     }
 
     pub async fn request_json_rpc(&self, request: JSONRPCRequest) -> IoResult<RequestResult> {
+        // A cancelled RPC may never get a reply. Wake the socket worker after the
+        // receiver drops so it can release any abandoned waiters on this connection.
+        struct Cancellation<'a>(Option<&'a tokio::sync::Notify>);
+        impl Drop for Cancellation<'_> {
+            fn drop(&mut self) {
+                if let Some(wake) = self.0 { wake.notify_one(); }
+            }
+        }
+        let mut cancellation = Cancellation(Some(&self.cancelled_requests));
         let (response_tx, response_rx) = oneshot::channel();
         self.command_tx
             .send(RemoteClientCommand::Request {
@@ -704,12 +721,14 @@ impl RemoteAppServerRequestHandle {
                     "remote app-server worker channel is closed",
                 )
             })?;
-        response_rx.await.map_err(|_| {
+        let result = response_rx.await.map_err(|_| {
             IoError::new(
                 ErrorKind::BrokenPipe,
                 "remote app-server request channel is closed",
             )
-        })?
+        })?;
+        cancellation.0 = None;
+        result
     }
 
     pub async fn request_typed<T>(&self, request: ClientRequest) -> Result<T, TypedRequestError>
